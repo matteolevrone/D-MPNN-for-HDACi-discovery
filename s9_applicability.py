@@ -1,27 +1,17 @@
-# Applicability domain: similarity to the training set, error calibration and prediction clipping
-
 import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from rdkit import DataStructs
-from s0_config import TARGET_COLS, SMILES_COL, GROUP_COL
+from s0_config import TARGET_COLS, SMILES_COL
 from s1_split import generate_fingerprints
-from s2_metrics import _style_axes, _spearman, C_BLUE, C_ORANGE, INK, INK_SOFT, GRID
+from s2_metrics import _style_axes, _spearman, C_BLUE, C_ORANGE, INK, INK_SOFT
 
-# Similarity bin edges for the error calibration; the last bin collects everything above 0.8
 SIM_BINS = (0.0, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.80, 1.01)
 
-# A compound is out of domain once the measured RMSE in its similarity bin exceeds this (pIC50 units)
 RMSE_TOLERANCE = 1.0
 
 
-# Nearest-neighbour similarity
-
-# Maximum Tanimoto similarity of each query to the reference set.
-# When both group arrays are given, reference compounds sharing the query's group are excluded: with
-# GroupKFold the same cluster never straddles a fold, so this reproduces the similarity each
-# out-of-fold prediction actually saw.
 def nn_similarity(query_smiles, reference_smiles, query_groups=None, reference_groups=None):
     q_fps, q_valid = generate_fingerprints([str(s) for s in query_smiles])
     r_fps, r_valid = generate_fingerprints([str(s) for s in reference_smiles])
@@ -39,9 +29,6 @@ def nn_similarity(query_smiles, reference_smiles, query_groups=None, reference_g
     return sim, q_valid
 
 
-# Error calibration
-
-# Measured error per similarity bin. One row per bin, over the non-missing entries of y_true.
 def calibrate(similarity, y_true, y_pred, bins=SIM_BINS):
     sim, true, pred = np.asarray(similarity), np.asarray(y_true), np.asarray(y_pred)
     idx = np.digitize(sim, np.asarray(bins)[1:-1], right=False)
@@ -67,15 +54,11 @@ def calibrate(similarity, y_true, y_pred, bins=SIM_BINS):
     return pd.DataFrame(rows)
 
 
-# Lowest similarity at which the measured RMSE is still within tolerance.
-# Returns the upper edge of the highest-similarity bin that breaches it, so every bin below the
-# threshold is one where the error was actually measured to be too large.
 def choose_threshold(cal, tolerance=RMSE_TOLERANCE):
     bad = cal[(cal['n_obs'] >= 2) & (cal['rmse'] > tolerance)]
     return float(bad['sim_high'].max()) if len(bad) else 0.0
 
 
-# Error-vs-similarity calibration plot
 def plot_calibration(cal, threshold, output_path, title='Applicability domain calibration',
                      tolerance=RMSE_TOLERANCE):
     d = cal[cal['n_obs'] >= 2]
@@ -101,16 +84,12 @@ def plot_calibration(cal, threshold, output_path, title='Applicability domain ca
     plt.show()
 
 
-# Prediction clipping
-
-# pIC50 range spanned by the observed labels; predictions outside it are extrapolation artefacts.
 def observed_bounds(y_true, margin=0.0):
     v = np.asarray(y_true, dtype=float).ravel()
     v = v[~np.isnan(v)]
     return float(v.min() - margin), float(v.max() + margin)
 
 
-# Clips predictions into bounds and reports which rows were touched
 def clip_predictions(preds, bounds):
     p = np.asarray(preds, dtype=np.float32)
     lo, hi = bounds
@@ -119,10 +98,6 @@ def clip_predictions(preds, bounds):
     return clipped, touched
 
 
-# Screening annotation
-
-# Adds the applicability-domain columns to a screening table.
-# preds is the (n, 9) matrix of per-isoform predictions aligned with df.
 def annotate(df, preds, reference_smiles, threshold, bounds, smiles_col=SMILES_COL,
              reference_groups=None, query_groups=None):
     out = df.reset_index(drop=True).copy()
@@ -138,7 +113,6 @@ def annotate(df, preds, reference_smiles, threshold, bounds, smiles_col=SMILES_C
     return out
 
 
-# Reports how many compounds survive the domain filter
 def domain_summary(annotated, label='library'):
     n = len(annotated)
     inside = int(annotated['in_domain'].sum())
@@ -150,15 +124,15 @@ def domain_summary(annotated, label='library'):
     return {'n': n, 'in_domain': inside, 'clipped': clipped}
 
 
-# Entire applicability-domain analysis
-
-# Calibrates the domain on out-of-fold and test predictions, then applies it to a screening library.
-# The two calibration sources are complementary: the test set measures the error on a genuinely
-# held-out split but its similarity never drops below ~0.27, so only the out-of-fold predictions
-# (with same-cluster neighbours excluded) populate the low-similarity bins where the threshold falls.
+# calibrate_on:
+#   'oof'      -> threshold and clipping bounds from development out-of-fold data only; the
+#                 external test set is calibrated separately and used purely as a check, so
+#                 it never informs the domain definition.
+#   'oof+test' -> legacy behaviour: development and test pairs pooled before binning.
 def run_applicability(cv_df, test_df, oof_path, bundle, library_smiles, output_dir,
-                      device='cpu', tolerance=RMSE_TOLERANCE, batch_size=32):
-    from s5_training import predict_dmpnn  # imported here so the helpers above stay torch-free
+                      device='cpu', tolerance=RMSE_TOLERANCE, batch_size=32,
+                      calibrate_on='oof'):
+    from s5_training import predict_dmpnn
 
     oof_npz = np.load(oof_path, allow_pickle=True)
     oof, y_oof, smiles_oof, groups_oof = (oof_npz['oof'], oof_npz['y_true'],
@@ -173,17 +147,39 @@ def run_applicability(cv_df, test_df, oof_path, bundle, library_smiles, output_d
     y_test = test_df[TARGET_COLS].values.astype(np.float32)
     sim_test, valid_test = nn_similarity(test_df[SMILES_COL], cv_df[SMILES_COL])
 
-    cal = calibrate(np.concatenate([sim_oof, sim_test]),
-                    np.vstack([y_oof[valid_oof], y_test[valid_test]]),
-                    np.vstack([oof[valid_oof], preds_test[valid_test]]))
+    # error-vs-similarity curve on each set on its own
+    cal_oof = calibrate(sim_oof, y_oof[valid_oof], oof[valid_oof])
+    cal_test = calibrate(sim_test, y_test[valid_test], preds_test[valid_test])
+    if calibrate_on == 'oof':
+        cal = cal_oof
+        bounds = observed_bounds(y_oof)
+    elif calibrate_on == 'oof+test':
+        cal = calibrate(np.concatenate([sim_oof, sim_test]),
+                        np.vstack([y_oof[valid_oof], y_test[valid_test]]),
+                        np.vstack([oof[valid_oof], preds_test[valid_test]]))
+        bounds = observed_bounds(np.vstack([y_oof, y_test]))
+    else:
+        raise ValueError(f"calibrate_on must be 'oof' or 'oof+test', got {calibrate_on!r}")
     threshold = choose_threshold(cal, tolerance)
-    bounds = observed_bounds(np.vstack([y_oof, y_test]))
+    threshold_pooled = choose_threshold(
+        cal if calibrate_on == 'oof+test' else
+        calibrate(np.concatenate([sim_oof, sim_test]),
+                  np.vstack([y_oof[valid_oof], y_test[valid_test]]),
+                  np.vstack([oof[valid_oof], preds_test[valid_test]])), tolerance)
+    print(f'[AD] calibrated on: {calibrate_on}')
     print(f'[AD] threshold = {threshold:.2f} NN-Tanimoto (RMSE tolerance {tolerance:.2f} pIC50)')
+    print(f'[AD] same criterion on development+test pooled would give {threshold_pooled:.2f} '
+          f'(reported for comparison only)')
     print(f'[AD] prediction bounds from observed labels = [{bounds[0]:.2f}, {bounds[1]:.2f}]')
 
     os.makedirs(output_dir, exist_ok=True)
     cal.to_csv(os.path.join(output_dir, 'calibration.csv'), index=False)
+    cal_test.to_csv(os.path.join(output_dir, 'calibration_test_check.csv'), index=False)
     plot_calibration(cal, threshold, os.path.join(output_dir, 'calibration.png'), tolerance=tolerance)
+    if len(cal_test[cal_test['n_obs'] >= 2]) >= 2:  # external check, on test pairs alone
+        plot_calibration(cal_test, threshold, os.path.join(output_dir, 'calibration_test_check.png'),
+                         title='Applicability domain: external check on the test set',
+                         tolerance=tolerance)
 
     print('[AD] D-MPNN predictions on the screening library...')
     lib = pd.DataFrame({SMILES_COL: [str(s) for s in library_smiles]})
@@ -191,6 +187,8 @@ def run_applicability(cv_df, test_df, oof_path, bundle, library_smiles, output_d
     annotated = annotate(lib, preds_lib, cv_df[SMILES_COL], threshold, bounds)
     summary = domain_summary(annotated, 'screening library')
     annotated.to_csv(os.path.join(output_dir, 'library_annotated.csv'), index=False)
-    return {'calibration': cal, 'threshold': threshold, 'bounds': bounds,
+    return {'calibration': cal, 'calibration_oof': cal_oof, 'calibration_test': cal_test,
+            'calibrated_on': calibrate_on,
+            'threshold': threshold, 'threshold_pooled': threshold_pooled, 'bounds': bounds,
             'annotated': annotated, 'summary': summary,
             'similarity': {'oof': sim_oof, 'test': sim_test}}

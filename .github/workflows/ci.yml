@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      # The tests cover the split, metrics, applicability domain and stacking.
+      # They need no GPU and no torch, so CI stays fast.
+      - name: Install test dependencies
+        run: pip install pytest numpy pandas scipy scikit-learn matplotlib seaborn rdkit openpyxl
+      - name: Run tests
+        run: python -m pytest -q

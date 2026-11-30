@@ -1,6 +1,8 @@
 # D-MPNN cross-validated training, seed selection, prediction
 
 import os
+import random
+import warnings
 import numpy as np
 import pandas as pd
 import torch
@@ -13,6 +15,31 @@ from s1_split import ks_log_p
 from s2_metrics import calculate_metrics
 from s4_dmpnn import (DMPNNModel, DynamicAugDataset, apply_global_scaler, bond_feature_dim,
                       build_base_graph_cache, fit_global_scaler, prepare_graph_data)
+
+
+# Reproducibility
+
+# Seeds python, numpy and torch and makes cuDNN deterministic. Call once, before training.
+# NOTE: the message-passing sum (scatter/atomicAdd on CUDA) has no fixed accumulation
+# order, so runs stay non bit-reproducible even after this: train several seeds and
+# report the spread rather than a single number.
+def set_global_seed(seed=42, deterministic_cudnn=True):
+    os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if deterministic_cudnn:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
+# Seeds each DataLoader worker, so the per-epoch graph augmentation is reproducible.
+def _seed_worker(worker_id):
+    s = torch.initial_seed() % 2 ** 32
+    np.random.seed(s)
+    random.seed(s)
 
 
 # Grouped cross-validation folds
@@ -155,13 +182,17 @@ def _train_one_fold(fold_idx, tr_idx, va_idx, smiles, Y, cache, node_dim, edge_d
     apply_global_scaler(tr_graphs, scaler)
     apply_global_scaler(va_graphs, scaler)
     pin_memory = device == 'cuda'
+    loader_gen = torch.Generator()  # shuffling and augmentation reproducible per fold
+    loader_gen.manual_seed(torch.initial_seed() + fold_idx)
     tr_loader = DataLoader(DynamicAugDataset(tr_graphs, edge_drop_prob, node_mask_prob),
                            batch_size=batch_size,
                            shuffle=True,
                            num_workers=num_workers,
                            pin_memory=pin_memory,
                            persistent_workers=num_workers > 0,
-                           drop_last=len(tr_graphs) % batch_size == 1)
+                           drop_last=len(tr_graphs) % batch_size == 1,
+                           generator=loader_gen,
+                           worker_init_fn=_seed_worker)
     va_loader = DataLoader(va_graphs, batch_size=batch_size, shuffle=False, num_workers=num_workers,
                            pin_memory=pin_memory, persistent_workers=num_workers > 0)
     model = DMPNNModel(node_dim, edge_dim, **model_kwargs).to(device)
@@ -252,7 +283,7 @@ def train_dmpnn(cv_df, n_seeds, model_kwargs, pretrained, output_dir, device, *,
                 k_folds=5, epochs=120, patience=18, batch_size=32, lr=5e-4, weight_decay=0.01,
                 grad_clip=1.0, edge_drop_prob=0.10, node_mask_prob=0.05, swa_start_frac=0.75,
                 swa_lr=1e-4, fold_n_trials=30, fold_seed=42, num_workers=4, warmup_epochs=5,
-                train_eval_every=5, seed_base=100):
+                train_eval_every=5, seed_base=100, folds=None):
     os.makedirs(output_dir, exist_ok=True)
     print(f'preparing graphs, folds and fold plots for {len(cv_df)} molecules (a few minutes)...')
     Y = cv_df[TARGET_COLS].values.astype(np.float32)
@@ -261,7 +292,12 @@ def train_dmpnn(cv_df, n_seeds, model_kwargs, pretrained, output_dir, device, *,
     cache = build_base_graph_cache(smiles)
     node_dim = next(iter(cache.values())).x.shape[1]
     edge_dim = bond_feature_dim()
-    folds = best_of_n_group_kfold(groups, Y, k_folds, fold_n_trials, fold_seed)
+    # folds may be passed in so that the LightGBM baseline scores its out-of-fold
+    # predictions on exactly the same partition (required for a clean stacking)
+    if folds is None:
+        folds = best_of_n_group_kfold(groups, Y, k_folds, fold_n_trials, fold_seed)
+    elif len(folds) != k_folds:
+        raise ValueError(f'folds has {len(folds)} entries but k_folds={k_folds}')
     result = {'fold_states': [], 'fold_scalers': [], 'fold_target_scalers': [], 'fold_metrics': [],
               'oof_per_seed': [],
               'n_seeds': n_seeds, 'model_kwargs': model_kwargs,
@@ -328,6 +364,56 @@ def seed_view(result, s):
             'oof': result['oof_per_seed'][s],
             'model_kwargs': result['model_kwargs'],
             'node_feat_dim': result['node_feat_dim'], 'edge_feat_dim': result['edge_feat_dim']}
+
+
+# Pools every fold of every seed into one view with the same shape as seed_view, so that
+# predict_dmpnn / export_bundle / the applicability domain work on it unchanged: the fold
+# ensemble simply averages n_seeds x k_folds models instead of k_folds. Averaging the seeds
+# removes the seed-selection step altogether and damps the run-to-run variation that the
+# non-deterministic message-passing sum introduces.
+def ensemble_view(result, seeds=None):
+    seeds = list(range(result['n_seeds'])) if seeds is None else list(seeds)
+    views = [seed_view(result, s) for s in seeds]
+    with warnings.catch_warnings():  # an all-NaN column would warn; it cannot occur here
+        warnings.simplefilter('ignore', RuntimeWarning)
+        oof = np.nanmean(np.stack([v['oof'] for v in views], axis=0), axis=0).astype(np.float32)
+    flat = lambda key: [x for v in views for x in v[key]]
+    return {'seed': 'ensemble(' + ','.join(str(s) for s in seeds) + ')',
+            'fold_states': flat('fold_states'),
+            'fold_scalers': flat('fold_scalers'),
+            'fold_target_scalers': flat('fold_target_scalers'),
+            'fold_metrics': flat('fold_metrics'),
+            'fold_val_mses': flat('fold_val_mses'),
+            'oof': oof,
+            'model_kwargs': result['model_kwargs'],
+            'node_feat_dim': result['node_feat_dim'], 'edge_feat_dim': result['edge_feat_dim']}
+
+
+# Side-by-side comparison of the two aggregation protocols, on cross-validation and on test.
+# The test column is reported, never used to choose: it is there to show the spread.
+def compare_seed_protocols(result, Y_cv, test_preds_per_seed, ensemble_test_preds, y_test,
+                           output_path=None):
+    rows = []
+    for s, p in enumerate(test_preds_per_seed):
+        view = seed_view(result, s)
+        rows.append({'protocol': f'seed {s}',
+                     'cv_oof_r2': calculate_metrics(view['oof'], Y_cv)['r2'],
+                     'test_r2': calculate_metrics(p, y_test)['r2'],
+                     'test_mse': calculate_metrics(p, y_test)['mse'],
+                     'test_spearman': calculate_metrics(p, y_test)['spearman_r']})
+    ens = ensemble_view(result)
+    m = calculate_metrics(ensemble_test_preds, y_test)
+    rows.append({'protocol': f"seed ensemble (n={result['n_seeds']})",
+                 'cv_oof_r2': calculate_metrics(ens['oof'], Y_cv)['r2'],
+                 'test_r2': m['r2'], 'test_mse': m['mse'], 'test_spearman': m['spearman_r']})
+    df = pd.DataFrame(rows)
+    single = df[df['protocol'].str.startswith('seed ')].iloc[:-1]
+    print(df.round(4).to_string(index=False))
+    print(f"  spread across single seeds on test: {single['test_r2'].max() - single['test_r2'].min():+.4f}"
+          f"  |  mean {single['test_r2'].mean():.4f} +/- {single['test_r2'].std(ddof=1):.4f}")
+    if output_path:
+        df.to_csv(output_path, index=False)
+    return df
 
 
 # Picks the seed with the highest R2 on its OOF predictions

@@ -45,7 +45,11 @@ def predict_lgbm_per_target(models, X):
 
 
 # Entire baseline
-def run_lgbm_baseline(train_df, val_df, test_df, output_dir):
+# folds: list of (train_idx, val_idx) over cv_df = train+val, as returned by
+# s5_training.best_of_n_group_kfold. Passing the same folds used by the D-MPNN makes the
+# two sets of out-of-fold predictions comparable, which is what the Ridge stacking needs.
+# Left as None, the function falls back to sklearn's GroupKFold.
+def run_lgbm_baseline(train_df, val_df, test_df, output_dir, folds=None):
     cv_df = pd.concat([train_df, val_df]).reset_index(drop=True)
     X_train, valid_train = featurize(cv_df[SMILES_COL])
     Y_train = cv_df.iloc[valid_train][TARGET_COLS].values.astype(np.float32)
@@ -58,10 +62,18 @@ def run_lgbm_baseline(train_df, val_df, test_df, output_dir):
     metrics_test = calculate_metrics(preds_test, Y_test)
     print(f"[LGBM] Test R²={metrics_test['r2']:.4f}  MSE={metrics_test['mse']:.4f}")
 
-    print('[LGBM] OOF CV (5-fold grouped) for stacking...')
     groups = cv_df[GROUP_COL].values[valid_train]
+    if folds is None:
+        print('[LGBM] OOF CV (sklearn GroupKFold, 5 folds) for stacking...')
+        cv_folds = list(GroupKFold(n_splits=5).split(X_train, Y_train, groups=groups))
+    else:
+        if len(valid_train) != len(cv_df):  # shared folds index cv_df rows, not the filtered ones
+            raise ValueError(f'{len(cv_df) - len(valid_train)} unparseable SMILES in train+val: '
+                             'shared folds would be misaligned, pass folds=None')
+        print(f'[LGBM] OOF CV on the {len(folds)} folds shared with the D-MPNN...')
+        cv_folds = folds
     oof = np.full_like(Y_train, np.nan, dtype=np.float32)
-    for fold_idx, (tr_i, va_i) in enumerate(GroupKFold(n_splits=5).split(X_train, Y_train, groups=groups), start=1):
+    for fold_idx, (tr_i, va_i) in enumerate(cv_folds, start=1):
         fold_models = fit_lgbm_per_target(X_train[tr_i], Y_train[tr_i])
         oof[va_i] = predict_lgbm_per_target(fold_models, X_train[va_i])
         print(f'  fold {fold_idx}: done')

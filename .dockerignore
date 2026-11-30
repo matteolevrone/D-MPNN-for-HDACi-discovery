@@ -1,0 +1,6 @@
+.git
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+outputs/dmpnn/seed*_fold_states.pt
+tests/
