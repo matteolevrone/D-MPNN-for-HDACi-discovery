@@ -114,7 +114,7 @@ entry point called by the notebook last.
   chirality, membership of 3- to 7-membered rings, total valence, radical electrons) and
   8 bond features (bond type, conjugation, in-ring, stereochemistry). The implementation
   reports `node_in_features=29` and `edge_in_features=10` because `one_hot_encoding`
-  appends a trailing "other" slot to each one-hot block — three on atoms (atom type,
+  appends a trailing "other" slot to each one-hot block, in particular three on atoms (atom type,
   hybridisation, chirality) and two on bonds (bond type, stereochemistry). Since every
   block sums to exactly one, those five columns are linearly dependent on the rest and
   add no representational capacity: their contribution is absorbable into the bias, and
@@ -198,9 +198,8 @@ supported by its own group — and the error is computed in each bin
 | 0.65–0.80 | 3906 | 0.758 | 0.519 |
 | 0.80–1.00 | 1338 | 0.716 | 0.531 |
 
-Below 0.45 the RMSE exceeds one pIC50 unit — a tenfold error in IC50 — and below 0.35
-R² is indistinguishable from zero: the ranking is uninformative there. **The threshold is
-set at 0.45.**
+Below 0.45 the RMSE exceeds one pIC50 unit and below 0.35 R² is indistinguishable from zero: the ranking is uninformative there. 
+**The threshold is set at 0.45.**
 
 The held-out test set is calibrated separately and never enters the threshold, so the
 domain definition is independent of it (`calibration_test_check.csv`). As an external
@@ -221,7 +220,7 @@ reason the out-of-fold predictions are the ones that fix the threshold.
 | **in domain *and* predicted > 6** | **0** |
 
 94% of the library sits outside the domain, and no compound is both inside the domain and
-predicted active — the most potent in-domain prediction is 5.71. The unfiltered top-15 by
+predicted active, since the most potent in-domain prediction is 5.71. The unfiltered top-15 by
 selectivity score has a median NN-Tanimoto of 0.26, roughly a third of the training
 similarity the test set enjoys, so that ranking is not interpretable as a hit list.
 

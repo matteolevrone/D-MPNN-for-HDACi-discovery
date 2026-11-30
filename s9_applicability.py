@@ -1,3 +1,5 @@
+# Applicability domain
+
 import os
 import numpy as np
 import pandas as pd
@@ -7,11 +9,16 @@ from s0_config import TARGET_COLS, SMILES_COL
 from s1_split import generate_fingerprints
 from s2_metrics import _style_axes, _spearman, C_BLUE, C_ORANGE, INK, INK_SOFT
 
+# Similarity bin edges 
 SIM_BINS = (0.0, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.80, 1.01)
 
+# RMSE threshold (pIC50 units)
 RMSE_TOLERANCE = 1.0
 
 
+# Nearest-neighbour similarity
+
+# Maximum Tanimoto similarity of each query to the reference set.
 def nn_similarity(query_smiles, reference_smiles, query_groups=None, reference_groups=None):
     q_fps, q_valid = generate_fingerprints([str(s) for s in query_smiles])
     r_fps, r_valid = generate_fingerprints([str(s) for s in reference_smiles])
@@ -29,6 +36,7 @@ def nn_similarity(query_smiles, reference_smiles, query_groups=None, reference_g
     return sim, q_valid
 
 
+# Error calibration
 def calibrate(similarity, y_true, y_pred, bins=SIM_BINS):
     sim, true, pred = np.asarray(similarity), np.asarray(y_true), np.asarray(y_pred)
     idx = np.digitize(sim, np.asarray(bins)[1:-1], right=False)
@@ -54,6 +62,7 @@ def calibrate(similarity, y_true, y_pred, bins=SIM_BINS):
     return pd.DataFrame(rows)
 
 
+# Lowest similarity at which the threshold is respected
 def choose_threshold(cal, tolerance=RMSE_TOLERANCE):
     bad = cal[(cal['n_obs'] >= 2) & (cal['rmse'] > tolerance)]
     return float(bad['sim_high'].max()) if len(bad) else 0.0
@@ -84,11 +93,12 @@ def plot_calibration(cal, threshold, output_path, title='Applicability domain ca
     plt.show()
 
 
+# Prediction clipping
+
 def observed_bounds(y_true, margin=0.0):
     v = np.asarray(y_true, dtype=float).ravel()
     v = v[~np.isnan(v)]
     return float(v.min() - margin), float(v.max() + margin)
-
 
 def clip_predictions(preds, bounds):
     p = np.asarray(preds, dtype=np.float32)
@@ -96,7 +106,6 @@ def clip_predictions(preds, bounds):
     clipped = np.clip(p, lo, hi)
     touched = np.any((p < lo) | (p > hi), axis=1) if p.ndim == 2 else (p < lo) | (p > hi)
     return clipped, touched
-
 
 def annotate(df, preds, reference_smiles, threshold, bounds, smiles_col=SMILES_COL,
              reference_groups=None, query_groups=None):
@@ -112,7 +121,7 @@ def annotate(df, preds, reference_smiles, threshold, bounds, smiles_col=SMILES_C
         out[f'pred_{col}'] = clipped[:, j]
     return out
 
-
+# Reports how many compounds survive the domain filter
 def domain_summary(annotated, label='library'):
     n = len(annotated)
     inside = int(annotated['in_domain'].sum())
@@ -123,7 +132,7 @@ def domain_summary(annotated, label='library'):
           f"q90={annotated['nn_tanimoto'].quantile(0.90):.3f}  max={annotated['nn_tanimoto'].max():.3f}")
     return {'n': n, 'in_domain': inside, 'clipped': clipped}
 
-
+# Entire applicability-domain analysis
 # calibrate_on:
 #   'oof'      -> threshold and clipping bounds from development out-of-fold data only; the
 #                 external test set is calibrated separately and used purely as a check, so

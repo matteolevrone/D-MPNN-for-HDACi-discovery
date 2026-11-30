@@ -209,11 +209,15 @@ def r2_vs_ranking_plot(r2_df, ranking_df, output_path):
 
 # Grouped bar chart of test R2 per isoform across models.
 def r2_comparison_plot(df, output_path, models=('LGBM', 'DMPNN', 'Stacking'),
-                       labels=('LightGBM (baseline)', 'D-MPNN', 'Stacking'), underpowered_n=25):
+                       labels=('LightGBM (baseline)', 'D-MPNN', 'Stacking'), underpowered_n=25,
+                       figsize=(16, 6.2), font_size=12):
+    if font_size <= 0:
+        raise ValueError('font_size must be greater than 0')
+    font_scale = font_size / 12
     iso = list(df['isoform']); n_test = df['n_test'].to_numpy()
     x = np.arange(len(iso) + 1); width = 0.26
     colors = [C_BLUE, C_ORANGE, C_AQUA]
-    fig, ax = plt.subplots(figsize=(16, 6.2), facecolor=SURFACE)
+    fig, ax = plt.subplots(figsize=figsize, facecolor=SURFACE)
     for i, name in enumerate(iso):  # light band behind Class I isoforms
         if name in CLASS_I_ISOFORMS:
             ax.axvspan(i - 0.5, i + 0.5, color=C_BLUE, alpha=0.06, lw=0, zorder=0)
@@ -224,19 +228,21 @@ def r2_comparison_plot(df, output_path, models=('LGBM', 'DMPNN', 'Stacking'),
         ax.bar(x + off, vals, width * 0.92, color=colors[k], label=lab, zorder=3)
         for xi, vi in zip(x + off, vals):
             ax.annotate(f'{vi:.2f}', (xi, vi), xytext=(0, 3 if vi >= 0 else -3), textcoords='offset points',
-                        ha='center', va='bottom' if vi >= 0 else 'top', fontsize=8.5, color=INK)
+                        ha='center', va='bottom' if vi >= 0 else 'top', fontsize=8.5 * font_scale, color=INK)
     ax.axhline(0, color=INK_SOFT, lw=1, zorder=4)
     ax.set_xticks(x)
     ax.set_xticklabels([f'{n}{"*" if t < underpowered_n else ""}' for n, t in zip(iso, n_test)] + ['Mean'],
-                       fontsize=12, color=INK)
-    ax.set_ylabel('Test R²', color=INK_SOFT, fontsize=13)
-    ax.set_title('Test R² per isoform: baseline vs D-MPNN vs stacking', loc='left', fontsize=16,
+                       fontsize=font_size, color=INK)
+    ax.set_ylabel('Test R²', color=INK_SOFT, fontsize=13 * font_scale)
+    ax.set_title('Test R² per isoform: baseline vs D-MPNN vs stacking', loc='left', fontsize=16 * font_scale,
                  weight='bold', color=INK, pad=34)
-    ax.legend(loc='lower left', bbox_to_anchor=(0, 1.0), ncol=len(models), frameon=False, fontsize=12,
+    ax.legend(loc='lower left', bbox_to_anchor=(0, 1.0), ncol=len(models), frameon=False, fontsize=font_size,
               labelcolor=INK, handlelength=1.2)
     ax.margins(y=0.1)
     _style_axes(ax)
+    ax.tick_params(axis='x', labelsize=font_size)
+    ax.tick_params(axis='y', labelsize=11 * font_scale)
     fig.text(0.07, -0.01, f'Shaded: Class I isoforms.   * n_test < {underpowered_n}.',
-             fontsize=10.5, color=INK_SOFT)
+             fontsize=10.5 * font_scale, color=INK_SOFT)
     fig.savefig(output_path, dpi=300, bbox_inches='tight', facecolor=SURFACE)
     plt.close(fig)
