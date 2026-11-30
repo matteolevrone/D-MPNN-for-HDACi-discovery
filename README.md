@@ -247,8 +247,11 @@ hydroxamate raises both terms and nets out near zero.
   `seed_protocol_comparison.csv`, and carries forward either the 15-model ensemble
   (`DMPNN_AGG='ensemble'`, the default) or the best-CV single seed
   (`DMPNN_AGG='selected'`).
-- The published loss-curve figure was produced with early stopping disabled for visual
-  clarity only; a normal run yields truncated curves.
+- The loss-curve figures come from the published run, so the curves are truncated at
+  different epochs: each fold stops at its best epoch plus the early-stopping patience of
+  18, and only a fold that survives to epoch 90 enters the SWA phase and runs to the full
+  budget. In the published run five of the fifteen folds reach it. The curves flatten
+  rather than turn upwards, which is the point of the figure.
 - Feature dimensions are `node_in_features=29` and `edge_in_features=10`, and the global
   block holds 25 RDKit descriptors. These are the dimensions encoded in the pre-trained
   checkpoint (`W_i` is `160 × 39`, `W_o` is `160 × 189`), so the trailing one-hot slots
